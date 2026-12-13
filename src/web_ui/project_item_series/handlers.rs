@@ -421,6 +421,7 @@ pub async fn create_project_item_series_form(
                 .filter(|s| !s.is_empty())
                 .and_then(|s| s.parse().ok()),
         },
+        tz,
     )
     .await?;
 

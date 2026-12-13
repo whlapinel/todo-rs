@@ -45,8 +45,12 @@ pub async fn create_item_series(
     server::Extension(projects): server::Extension<Arc<dyn ProjectRepo>>,
     server::Extension(teams): server::Extension<Arc<dyn TeamRepo>>,
     server::Extension(item_series): server::Extension<Arc<dyn ItemSeriesRepo>>,
+    server::Extension(users): server::Extension<Arc<dyn UserRepo>>,
     server::Extension(auth): server::Extension<AuthUser>,
 ) -> Result<output::CreateItemSeriesOutput, error::CreateItemSeriesError> {
+    // Same stand-in as `update_item_series`: the local day the anchor is snapped against
+    // (see `item_series_service::create_series`) comes from the stored profile timezone.
+    let tz_offset_minutes = resolve_tz_offset_minutes(&users, &auth.user_id).await;
     let series_id = item_series_service::create_series(
         &projects,
         &teams,
@@ -66,6 +70,7 @@ pub async fn create_item_series(
             points: input.points,
             priority: input.priority,
         },
+        tz_offset_minutes,
     )
     .await
     .map_err(|e| error::CreateItemSeriesError::from(to_msg(e)))?;

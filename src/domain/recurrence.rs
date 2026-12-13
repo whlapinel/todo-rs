@@ -476,6 +476,41 @@ pub fn occurrences_between(
         .collect()
 }
 
+/// The first occurrence of `rule` on or after the start of `anchor`'s local day — or
+/// `anchor` unchanged when there's none in the next two years, which no parseable rule
+/// produces.
+///
+/// Exists because `occurrences_between` only yields `anchor` when it matches the pattern
+/// (Jan 1 is not an occurrence of "every month on the 2nd sunday", nor of "every day at
+/// 8am" if it's 9am). Measuring from the start of the local day rather than from `anchor`
+/// itself keeps a time-of-day override's earlier slot on the same day ("every day at 8am"
+/// anchored at 9pm snaps to 8am that day, not the next).
+pub fn first_on_or_after(
+    rule: &RecurrenceRule,
+    anchor: DateTime<Utc>,
+    tz_offset_minutes: i32,
+) -> DateTime<Utc> {
+    use chrono::Timelike;
+    let local = to_local(anchor, tz_offset_minutes);
+    let local_midnight = local
+        .with_hour(0)
+        .and_then(|d| d.with_minute(0))
+        .and_then(|d| d.with_second(0))
+        .and_then(|d| d.with_nanosecond(0))
+        .unwrap_or(local);
+    let day_start = from_local(local_midnight, tz_offset_minutes);
+    occurrences_between(
+        rule,
+        anchor,
+        day_start,
+        anchor + Duration::days(731),
+        tz_offset_minutes,
+    )
+    .first()
+    .copied()
+    .unwrap_or(anchor)
+}
+
 fn next_month_day(from: DateTime<Utc>, day: u32) -> DateTime<Utc> {
     let next_month = from + Months::new(1);
     let days_in_month = days_in_month(next_month.year(), next_month.month());
@@ -969,6 +1004,40 @@ mod tests {
         assert_eq!(
             retreat_once(&rule, dt(2026, 2, 8, 9, 0), 0),
             dt(2026, 1, 11, 9, 0)
+        );
+    }
+
+    #[test]
+    fn first_on_or_after_snaps_an_off_pattern_anchor() {
+        let rule = parse("every month on the 2nd sunday").unwrap();
+        assert_eq!(
+            first_on_or_after(&rule, dt(2026, 1, 1, 9, 0), 0),
+            dt(2026, 1, 11, 9, 0)
+        );
+        // On-pattern: unchanged.
+        assert_eq!(
+            first_on_or_after(&rule, dt(2026, 1, 11, 9, 0), 0),
+            dt(2026, 1, 11, 9, 0)
+        );
+        // Past this month's: next month's.
+        assert_eq!(
+            first_on_or_after(&rule, dt(2026, 1, 12, 9, 0), 0),
+            dt(2026, 2, 8, 9, 0)
+        );
+        // A time override keeps that same day's earlier slot.
+        let rule = parse("every day at 8am").unwrap();
+        assert_eq!(
+            first_on_or_after(&rule, dt(2026, 1, 1, 21, 0), 0),
+            dt(2026, 1, 1, 8, 0)
+        );
+        // Local-day evaluation: Sun Jan 11 07:00 UTC is Sat Jan 10 23:00 PST — a UTC 2nd
+        // Sunday but not a local one — so it snaps to the local 2nd Sunday, 23:00 PST
+        // (Mon Jan 12 07:00 UTC).
+        let rule = parse("every month on the 2nd sunday").unwrap();
+        let pst = 480;
+        assert_eq!(
+            first_on_or_after(&rule, dt(2026, 1, 11, 7, 0), pst),
+            dt(2026, 1, 12, 7, 0)
         );
     }
 }

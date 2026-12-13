@@ -1026,6 +1026,28 @@ fn normalize_series_recurrence(recurrence: &str) -> Result<String, ItemError> {
         .map_err(ItemError::Invalid)
 }
 
+/// Move `anchor` onto its own schedule: the first occurrence of `recurrence` on or after
+/// the anchor's local day (`recurrence::first_on_or_after`). Runs on every create/update,
+/// alongside `normalize_series_recurrence`, because a fresh Task series' current
+/// occurrence *is* its anchor (`current_occurrence_date`) while every list, the rotation
+/// index and `realigned_cursor` read `occurrences_between`, which omits an off-pattern
+/// anchor. Unsnapped, "every month on the 2nd sunday" anchored on Dec 20 had a current
+/// occurrence that never rendered and a Jan 10 row that was rejected as out of order —
+/// and `occurrence_index` underflowed on it. A no-op for an anchor already on schedule.
+/// Existing rows are not migrated; an off-pattern one is fixed by its next save.
+fn snap_series_anchor(
+    recurrence: &str,
+    anchor: DateTime<Utc>,
+    tz_offset_minutes: i32,
+) -> Result<DateTime<Utc>, ItemError> {
+    let rule = recurrence::parse(recurrence).map_err(ItemError::Invalid)?;
+    Ok(recurrence::first_on_or_after(
+        &rule,
+        anchor,
+        tz_offset_minutes,
+    ))
+}
+
 /// The only two legal values for `basis` are `None` and `Some("COMPLETION")` — see
 /// `ItemSeries::basis`'s doc comment, including why the once-legal `"DUE_DATE"` is now
 /// rejected like any other unrecognized string rather than silently treated as `None`.
@@ -1208,12 +1230,15 @@ pub async fn create_series(
     series_repo: &Arc<dyn ItemSeriesRepo>,
     requester_user_id: &str,
     params: CreateItemSeriesParams,
+    tz_offset_minutes: i32,
 ) -> Result<String, ItemError> {
     require_project_member(projects, teams, &params.project_id, requester_user_id).await?;
     validate_series_item_type(params.item_type)?;
     validate_series_event_type(&params.event_type)?;
+    let recurrence = normalize_series_recurrence(&params.recurrence)?;
     let params = CreateItemSeriesParams {
-        recurrence: normalize_series_recurrence(&params.recurrence)?,
+        anchor_date: snap_series_anchor(&recurrence, params.anchor_date, tz_offset_minutes)?,
+        recurrence,
         ..params
     };
     validate_series_basis(params.item_type, &params.basis, &params.recurrence)?;
@@ -1367,8 +1392,12 @@ pub async fn update_series(
         ));
     }
     validate_series_event_type(&params.event_type)?;
+    let recurrence = normalize_series_recurrence(&params.recurrence)?;
+    // Snapped before `realigned_cursor` below, so the cursor is re-aligned onto the
+    // schedule actually being stored.
     let params = UpdateItemSeriesParams {
-        recurrence: normalize_series_recurrence(&params.recurrence)?,
+        anchor_date: snap_series_anchor(&recurrence, params.anchor_date, tz_offset_minutes)?,
+        recurrence,
         ..params
     };
     validate_series_basis(params.item_type, &params.basis, &params.recurrence)?;
@@ -4009,10 +4038,90 @@ mod tests {
             &series_repo,
             "owner1",
             create_params("p1"),
+            0,
         )
         .await
         .expect("owner should be able to create a series");
         assert_eq!(id, "new-series-id");
+    }
+
+    #[tokio::test]
+    async fn create_series_snaps_an_off_pattern_anchor_onto_the_schedule() {
+        let mut projects_mock = MockProjectRepo::new();
+        projects_mock
+            .expect_get()
+            .returning(|_| Ok(personal_project()));
+        let projects: Arc<dyn ProjectRepo> = Arc::new(projects_mock);
+        let teams: Arc<dyn TeamRepo> = Arc::new(MockTeamRepo::new());
+
+        // Dec 20 2026 is past December's 2nd Sunday (the 13th), so the first occurrence on
+        // or after it is Jan 10 2027 — same time of day, recurrence stored canonical.
+        let mut series_mock = MockItemSeriesRepo::new();
+        series_mock
+            .expect_create_series()
+            .withf(|s: &ItemSeries| {
+                s.anchor_date == utc("2027-01-10T23:59:59Z")
+                    && s.recurrence == "every month on the 2nd sunday"
+            })
+            .times(1)
+            .returning(|_| Ok("new-series-id".to_string()));
+        let series_repo: Arc<dyn ItemSeriesRepo> = Arc::new(series_mock);
+
+        create_series(
+            &projects,
+            &teams,
+            &series_repo,
+            "owner1",
+            CreateItemSeriesParams {
+                recurrence: "Monthly on the second Sunday".to_string(),
+                anchor_date: utc("2026-12-20T23:59:59Z"),
+                item_type: ItemKind::Task,
+                ..create_params("p1")
+            },
+            0,
+        )
+        .await
+        .expect("create should succeed");
+    }
+
+    #[tokio::test]
+    async fn update_series_snaps_an_off_pattern_anchor_onto_the_schedule() {
+        let mut series_mock = MockItemSeriesRepo::new();
+        series_mock
+            .expect_get_series()
+            .returning(|_| Ok(series("p1")));
+        // Last Friday of December 2026 is the 25th.
+        series_mock
+            .expect_update_series()
+            .withf(|_, s: &ItemSeries| s.anchor_date == utc("2026-12-25T09:00:00Z"))
+            .times(1)
+            .returning(|_, _| Ok(()));
+        series_mock
+            .expect_set_rotation_members()
+            .returning(|_, _| Ok(()));
+        let series_repo: Arc<dyn ItemSeriesRepo> = Arc::new(series_mock);
+        let mut projects_mock = MockProjectRepo::new();
+        projects_mock
+            .expect_get()
+            .returning(|_| Ok(personal_project()));
+        let projects: Arc<dyn ProjectRepo> = Arc::new(projects_mock);
+        let teams: Arc<dyn TeamRepo> = Arc::new(MockTeamRepo::new());
+
+        update_series(
+            &projects,
+            &teams,
+            &series_repo,
+            "owner1",
+            "s1",
+            UpdateItemSeriesParams {
+                recurrence: "last friday of the month".to_string(),
+                anchor_date: utc("2026-12-01T09:00:00Z"),
+                ..update_params()
+            },
+            0,
+        )
+        .await
+        .expect("update should succeed");
     }
 
     #[tokio::test]
@@ -4031,6 +4140,7 @@ mod tests {
             &series_repo,
             "not-the-owner",
             create_params("p1"),
+            0,
         )
         .await;
         assert!(result.is_err());
@@ -4055,7 +4165,7 @@ mod tests {
 
         let mut params = create_params("p1");
         params.item_type = ItemKind::Task;
-        let id = create_series(&projects, &teams, &series_repo, "owner1", params)
+        let id = create_series(&projects, &teams, &series_repo, "owner1", params, 0)
             .await
             .expect("owner should be able to create a task-typed series");
         assert_eq!(id, "new-series-id");
@@ -4079,7 +4189,7 @@ mod tests {
         let mut params = create_params("p1");
         params.item_type = ItemKind::Event;
         params.assigned_to_user_id = Some("member1".to_string());
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4098,7 +4208,7 @@ mod tests {
         let mut params = create_params("p1");
         params.item_type = ItemKind::Task;
         params.points = Some(10);
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4128,7 +4238,7 @@ mod tests {
         params.item_type = ItemKind::Task;
         params.assigned_to_user_id = Some("member1".to_string());
         params.points = Some(10);
-        let id = create_series(&projects, &teams, &series_repo, "admin1", params)
+        let id = create_series(&projects, &teams, &series_repo, "admin1", params, 0)
             .await
             .expect("admin should be able to set assignment and points");
         assert_eq!(id, "new-series-id");
@@ -4160,7 +4270,7 @@ mod tests {
         params.item_type = ItemKind::Task;
         params.assigned_to_user_id = Some("member1".to_string());
         params.points = Some(10);
-        let id = create_series(&projects, &teams, &series_repo, "member1", params)
+        let id = create_series(&projects, &teams, &series_repo, "member1", params, 0)
             .await
             .expect("non-admin member should still be able to set assignment");
         assert_eq!(id, "new-series-id");
@@ -4185,7 +4295,7 @@ mod tests {
         params.item_type = ItemKind::Task;
         params.assigned_to_user_id = Some("member1".to_string());
         params.rotation_user_ids = Some(vec!["member1".to_string(), "member2".to_string()]);
-        let result = create_series(&projects, &teams, &series_repo, "member1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "member1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4207,7 +4317,7 @@ mod tests {
         let mut params = create_params("p1");
         params.item_type = ItemKind::Task;
         params.rotation_user_ids = Some(vec![]);
-        let result = create_series(&projects, &teams, &series_repo, "member1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "member1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4233,7 +4343,7 @@ mod tests {
         let mut params = create_params("p1");
         params.item_type = ItemKind::Task;
         params.rotation_user_ids = Some(vec!["member1".to_string(), "stranger".to_string()]);
-        let result = create_series(&projects, &teams, &series_repo, "member1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "member1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4268,7 +4378,7 @@ mod tests {
         let mut params = create_params("p1");
         params.item_type = ItemKind::Task;
         params.rotation_user_ids = Some(vec!["member1".to_string(), "member2".to_string()]);
-        let id = create_series(&projects, &teams, &series_repo, "member1", params)
+        let id = create_series(&projects, &teams, &series_repo, "member1", params, 0)
             .await
             .expect("member should be able to set up a rotation");
         assert_eq!(id, "new-series-id");
@@ -4288,7 +4398,7 @@ mod tests {
 
         let mut params = create_params("p1");
         params.item_type = ItemKind::Template;
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4306,7 +4416,7 @@ mod tests {
 
         let mut params = create_params("p1");
         params.item_type = ItemKind::Simple;
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4325,7 +4435,7 @@ mod tests {
         let mut params = create_params("p1");
         params.item_type = ItemKind::Task;
         params.event_type = Some("rain".to_string());
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4346,7 +4456,7 @@ mod tests {
         let mut params = create_params("p1");
         params.item_type = ItemKind::Event;
         params.event_type = Some("rain".to_string());
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4368,7 +4478,7 @@ mod tests {
         let mut params = create_params("p1");
         params.item_type = ItemKind::Task;
         params.event_type = None;
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(result.is_ok());
     }
 
@@ -4387,7 +4497,7 @@ mod tests {
         let mut params = create_params("p1");
         params.item_type = ItemKind::Event;
         params.basis = Some("COMPLETION".to_string());
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4411,7 +4521,7 @@ mod tests {
         params.item_type = ItemKind::Task;
         params.event_type = None;
         params.basis = Some("DUE_DATE".to_string());
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4431,7 +4541,7 @@ mod tests {
         params.item_type = ItemKind::Task;
         params.event_type = None;
         params.basis = Some("BOGUS".to_string());
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4453,7 +4563,7 @@ mod tests {
         // create_params()'s default recurrence is "every monday" — a WeeklyDay pattern,
         // not an "every N units" one.
         params.basis = Some("COMPLETION".to_string());
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(matches!(result, Err(ItemError::Invalid(_))));
     }
 
@@ -4478,7 +4588,7 @@ mod tests {
         params.event_type = None;
         params.recurrence = "every 3 days".to_string();
         params.basis = Some("COMPLETION".to_string());
-        let result = create_series(&projects, &teams, &series_repo, "owner1", params).await;
+        let result = create_series(&projects, &teams, &series_repo, "owner1", params, 0).await;
         assert!(result.is_ok());
     }
 

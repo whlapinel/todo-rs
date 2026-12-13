@@ -575,7 +575,10 @@ prl series list <project-id>
 ### Create an item series
 
 `<anchor>` accepts the same `YYYY-MM-DD`-or-Unix-timestamp format as
-`--due`/`--scheduled` elsewhere.
+`--due`/`--scheduled` elsewhere. It doesn't have to fall on the pattern: the
+server moves it forward to the first matching date on or after it, so
+`"every month on the 2nd sunday" 2026-12-20` is stored with an anchor of
+2027-01-10.
 
 ```sh
 prl series create <project-id> "Standup" "every weekday" 2026-08-17 --item-type event
