@@ -539,6 +539,8 @@ old per-item flag used to:
 | Every N months | `every month` |
 | Every N years | `every year` |
 | Day of month | `every month on the 15th` |
+| Nth weekday of month | `every month on the 2nd sunday`, `monthly on the third friday` |
+| Last weekday of month | `last friday of the month`, `every month on the last friday` |
 | Day of week | `every monday` |
 
 A child item (created with `--parent`) or an event-linked task (created with

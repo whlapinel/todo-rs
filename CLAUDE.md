@@ -139,7 +139,7 @@ Other domain modules follow the same "plain struct + doc comment" shape and are 
 
 Item-level recurrence (a completed item spawning its own successor) was retired in Stage 10 of `docs/archived/recurring-events-virtual-occurrences-rough-plan.md`: a one-time migration moved every recurring item onto an `item_series`, and the mechanism's code — `Item::next_recurrence`, `clone_children`, `archive_recurrence`, `repoint_source_event_tasks`, and the `recurrence`/`recurrenceBasis` Smithy fields — was deleted. Anyone wanting a recurring item now creates an item series (see below), not an item with a recurrence string.
 
-`src/domain/recurrence.rs` itself is **not** retired: its English-phrase parser (`every N days/weeks/months/years`, `every month on the Nth`, `every [weekday]`), its `advance_once` stepper, and `occurrences_between` are exactly what item series use. What's gone is only `Item`-level usage.
+`src/domain/recurrence.rs` itself is **not** retired: its English-phrase parser (`every N days/weeks/months/years`, `every month on the Nth`, `every month on the 2nd sunday`/`last friday of the month`, `every [weekday]`), its `advance_once` stepper, and `occurrences_between` are exactly what item series use. What's gone is only `Item`-level usage.
 
 The domain `Recurrence` struct keeps `pattern`/`basis` and their accessors, deliberately, for two historical-display purposes: a Template's "↻ repeats" badge (an inert copy taken at "Save as template" time, from before the retirement) and any already-completed legacy row predating the migration. Nothing can populate them again — no Smithy field, CLI flag, MCP parameter, or form input carries them, so every create/update path constructs `Recurrence { pattern: None, basis: None, due_offset_days: ... }`.
 

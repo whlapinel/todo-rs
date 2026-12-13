@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Duration, Months, Utc, Weekday};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc, Weekday};
 use rrule::{Frequency, NWeekday, RRule, RRuleSet, Tz};
 
 #[derive(Debug, Clone)]
@@ -8,6 +8,11 @@ pub enum RecurrenceUnit {
     Months,
     Years,
     MonthlyDay(u32),
+    /// The Nth `Weekday` of every month: `1..=5`, or `-1` for "last" — the same signed
+    /// convention as RRULE's `BYDAY` (`2SU`, `-1FR`), so `to_rrule` passes it through
+    /// unchanged. A `5` skips months that have only four of that weekday rather than
+    /// clamping, which is what RRULE does too.
+    MonthlyWeekday(i8, Weekday),
     WeeklyDay(Weekday),
 }
 
@@ -38,10 +43,9 @@ fn parse_time_str(s: &str) -> Option<(u8, u8)> {
     }
     let (s, pm) = if let Some(t) = s.strip_suffix("pm") {
         (t, true)
-    } else if let Some(t) = s.strip_suffix("am") {
-        (t, false)
     } else {
-        return None;
+        let t = s.strip_suffix("am")?;
+        (t, false)
     };
     let (h_str, m_str) = if let Some(colon) = s.find(':') {
         (&s[..colon], &s[colon + 1..])
@@ -66,6 +70,13 @@ impl RecurrenceRule {
     /// "every 1 days" don't end up as three different-looking strings meaning the same
     /// thing. Always re-parses to an equivalent rule.
     pub fn canonical(&self) -> String {
+        let suffix = |n: u32| match (n % 100, n % 10) {
+            (11..=13, _) => "th",
+            (_, 1) => "st",
+            (_, 2) => "nd",
+            (_, 3) => "rd",
+            _ => "th",
+        };
         let plural = |n: u32, unit: &str| {
             if n == 1 {
                 format!("every {unit}")
@@ -79,27 +90,16 @@ impl RecurrenceRule {
             RecurrenceUnit::Months => plural(self.count, "month"),
             RecurrenceUnit::Years => plural(self.count, "year"),
             RecurrenceUnit::MonthlyDay(d) => {
-                let suffix = match (d % 100, d % 10) {
-                    (11..=13, _) => "th",
-                    (_, 1) => "st",
-                    (_, 2) => "nd",
-                    (_, 3) => "rd",
-                    _ => "th",
-                };
-                format!("every month on the {d}{suffix}")
+                format!("every month on the {d}{}", suffix(*d))
             }
-            RecurrenceUnit::WeeklyDay(w) => format!(
-                "every {}",
-                match w {
-                    Weekday::Mon => "monday",
-                    Weekday::Tue => "tuesday",
-                    Weekday::Wed => "wednesday",
-                    Weekday::Thu => "thursday",
-                    Weekday::Fri => "friday",
-                    Weekday::Sat => "saturday",
-                    Weekday::Sun => "sunday",
-                }
-            ),
+            RecurrenceUnit::WeeklyDay(w) => format!("every {}", weekday_name(*w)),
+            RecurrenceUnit::MonthlyWeekday(-1, w) => {
+                format!("every month on the last {}", weekday_name(*w))
+            }
+            RecurrenceUnit::MonthlyWeekday(n, w) => {
+                let n = *n as u32;
+                format!("every month on the {n}{} {}", suffix(n), weekday_name(*w))
+            }
         };
         match self.time_override {
             Some((h, m)) => {
@@ -125,12 +125,27 @@ pub fn parse(s: &str) -> Result<RecurrenceRule, String> {
     let (base, time_override) = strip_time_suffix(&s);
     let base = base.trim();
 
+    // Checked before the "every month on the Nth" branch below, which shares its prefix.
+    if let Some(unit) = parse_monthly_weekday(base) {
+        return Ok(RecurrenceRule {
+            unit,
+            count: 1,
+            raw: s,
+            time_override,
+        });
+    }
+
     if let Some(rest) = base.strip_prefix("every month on the ") {
-        let day: u32 = rest
-            .trim_end_matches(|c: char| !c.is_ascii_digit())
+        // Only an ordinal suffix may follow the number. Trimming every trailing non-digit
+        // would read a misspelled weekday ("2nd funday") as day 2 instead of an error.
+        let digits = ["st", "nd", "rd", "th"]
+            .iter()
+            .find_map(|sfx| rest.strip_suffix(sfx))
+            .unwrap_or(rest);
+        let day: u32 = digits
             .parse()
             .map_err(|_| format!("invalid day number in \"{s}\""))?;
-        if day < 1 || day > 31 {
+        if !(1..=31).contains(&day) {
             return Err(format!("day {day} out of range in \"{s}\""));
         }
         return Ok(RecurrenceRule {
@@ -225,6 +240,7 @@ pub fn parse(s: &str) -> Result<RecurrenceRule, String> {
         "unrecognized recurrence \"{s}\". Supported: \
         \"every N days/weeks/months/years\", \
         \"every month on the Nth\", \
+        \"every month on the 2nd sunday\" / \"last friday of the month\", \
         \"every [weekday]\", optionally followed by \"at H:MMam/pm\""
     ))
 }
@@ -234,12 +250,11 @@ fn extract_n(s: &str, unit: &str) -> Option<u32> {
     for prefix in &["every "] {
         if let Some(rest) = s.strip_prefix(prefix) {
             let parts: Vec<&str> = rest.splitn(2, ' ').collect();
-            if parts.len() == 2 {
-                if let Some(n) = parts[0].parse::<u32>().ok().filter(|n| *n > 0) {
-                    if parts[1] == unit || parts[1] == unit_singular {
-                        return Some(n);
-                    }
-                }
+            if parts.len() == 2
+                && let Some(n) = parts[0].parse::<u32>().ok().filter(|n| *n > 0)
+                && (parts[1] == unit || parts[1] == unit_singular)
+            {
+                return Some(n);
             }
         }
     }
@@ -257,6 +272,57 @@ fn parse_weekday(s: &str) -> Option<Weekday> {
         "sunday" | "sun" => Some(Weekday::Sun),
         _ => None,
     }
+}
+
+fn weekday_name(w: Weekday) -> &'static str {
+    match w {
+        Weekday::Mon => "monday",
+        Weekday::Tue => "tuesday",
+        Weekday::Wed => "wednesday",
+        Weekday::Thu => "thursday",
+        Weekday::Fri => "friday",
+        Weekday::Sat => "saturday",
+        Weekday::Sun => "sunday",
+    }
+}
+
+/// `1`–`5` for "1st"/"first" through "5th"/"fifth", `-1` for "last".
+fn parse_ordinal(s: &str) -> Option<i8> {
+    match s {
+        "1st" | "first" => Some(1),
+        "2nd" | "second" => Some(2),
+        "3rd" | "third" => Some(3),
+        "4th" | "fourth" => Some(4),
+        "5th" | "fifth" => Some(5),
+        "last" => Some(-1),
+        _ => None,
+    }
+}
+
+/// Recognizes an "Nth weekday of the month" phrase in any of its common spellings:
+///
+/// - `every month on the 2nd sunday`, `monthly on the third friday` (prefix form)
+/// - `last friday of the month`, `the 1st monday of every month` (suffix form)
+///
+/// A monthly marker (the prefix or the suffix) is required, so a bare "every 2nd monday"
+/// is rejected rather than guessed at — it reads just as naturally as "every other week".
+fn parse_monthly_weekday(base: &str) -> Option<RecurrenceUnit> {
+    const PREFIXES: [&str; 2] = ["every month on the ", "monthly on the "];
+    const SUFFIXES: [&str; 3] = [" of the month", " of every month", " of each month"];
+
+    let core = if let Some(rest) = PREFIXES.iter().find_map(|p| base.strip_prefix(p)) {
+        rest
+    } else {
+        let rest = SUFFIXES.iter().find_map(|sfx| base.strip_suffix(sfx))?;
+        let rest = rest.strip_prefix("every ").unwrap_or(rest);
+        rest.strip_prefix("the ").unwrap_or(rest)
+    };
+
+    let (ordinal, weekday) = core.split_once(' ')?;
+    Some(RecurrenceUnit::MonthlyWeekday(
+        parse_ordinal(ordinal)?,
+        parse_weekday(weekday.trim())?,
+    ))
 }
 
 /// One step forward from `reference`, per `rule` — never clamps to be after `Utc::now()`,
@@ -277,7 +343,7 @@ pub fn advance_once(
 /// One step backward from `reference`, per `rule` — `advance_once`'s mirror, used to
 /// restore a Task-typed `item_series`' cursor when uncompleting its most recently
 /// completed occurrence (`service::item_series::record_task_uncompletion`). An exact
-/// inverse of `advance_once` for `Days`/`Weeks`/`Months`/`Years`/`WeeklyDay`, but not
+/// inverse of `advance_once` for `Days`/`Weeks`/`Months`/`Years`/`WeeklyDay`/`MonthlyWeekday`, but not
 /// guaranteed for `MonthlyDay` across months of different lengths (e.g. day 31: Jan →
 /// Feb clamps to 28, and Feb → Mar does not un-clamp back to 31) — a narrow,
 /// pre-existing limitation of this module's clamping semantics (see `to_rrule`'s doc
@@ -324,6 +390,7 @@ fn advance(rule: &RecurrenceRule, from: DateTime<Utc>, tz_offset_minutes: i32) -
         RecurrenceUnit::Years => from + Months::new(rule.count * 12),
         RecurrenceUnit::MonthlyDay(day) => next_month_day(from, *day),
         RecurrenceUnit::WeeklyDay(weekday) => next_weekday(from, *weekday),
+        RecurrenceUnit::MonthlyWeekday(n, weekday) => next_month_weekday(from, *n, *weekday),
     };
     from_local(with_local_time(next, rule.time_override), tz_offset_minutes)
 }
@@ -337,6 +404,7 @@ fn retreat(rule: &RecurrenceRule, from: DateTime<Utc>, tz_offset_minutes: i32) -
         RecurrenceUnit::Years => from - Months::new(rule.count * 12),
         RecurrenceUnit::MonthlyDay(day) => prev_month_day(from, *day),
         RecurrenceUnit::WeeklyDay(weekday) => prev_weekday(from, *weekday),
+        RecurrenceUnit::MonthlyWeekday(n, weekday) => prev_month_weekday(from, *n, *weekday),
     };
     from_local(with_local_time(prev, rule.time_override), tz_offset_minutes)
 }
@@ -371,6 +439,9 @@ fn to_rrule(
         }
         RecurrenceUnit::WeeklyDay(weekday) => {
             RRule::new(Frequency::Weekly).by_weekday(vec![NWeekday::Every(*weekday)])
+        }
+        RecurrenceUnit::MonthlyWeekday(n, weekday) => {
+            RRule::new(Frequency::Monthly).by_weekday(vec![NWeekday::Nth(i16::from(*n), *weekday)])
         }
     };
 
@@ -422,7 +493,7 @@ fn prev_month_day(from: DateTime<Utc>, day: u32) -> DateTime<Utc> {
 fn next_weekday(from: DateTime<Utc>, weekday: Weekday) -> DateTime<Utc> {
     let mut d = from + Duration::days(1);
     while d.weekday() != weekday {
-        d = d + Duration::days(1);
+        d += Duration::days(1);
     }
     d
 }
@@ -430,9 +501,47 @@ fn next_weekday(from: DateTime<Utc>, weekday: Weekday) -> DateTime<Utc> {
 fn prev_weekday(from: DateTime<Utc>, weekday: Weekday) -> DateTime<Utc> {
     let mut d = from - Duration::days(1);
     while d.weekday() != weekday {
-        d = d - Duration::days(1);
+        d -= Duration::days(1);
     }
     d
+}
+
+/// The `n`th `weekday` of `year`-`month` (`-1` = last), or `None` when the month doesn't
+/// have one (a 5th weekday in a four-week month).
+fn nth_weekday_of_month(year: i32, month: u32, n: i8, weekday: Weekday) -> Option<NaiveDate> {
+    if n == -1 {
+        let mut d = NaiveDate::from_ymd_opt(year, month, days_in_month(year, month))?;
+        while d.weekday() != weekday {
+            d = d.pred_opt()?;
+        }
+        return Some(d);
+    }
+    NaiveDate::from_weekday_of_month_opt(year, month, weekday, u8::try_from(n).ok()?)
+}
+
+/// The first `n`th-`weekday` date strictly after `from`'s date, keeping `from`'s time of
+/// day. Searches from `from`'s own month, so an off-pattern anchor (Jan 1 for "2nd
+/// sunday") lands on that same month's occurrence rather than skipping it. Twelve months
+/// of lookahead always suffices — even a 5th weekday occurs at least every few months.
+fn next_month_weekday(from: DateTime<Utc>, n: i8, weekday: Weekday) -> DateTime<Utc> {
+    let start = from.date_naive().with_day(1).unwrap_or(from.date_naive());
+    (0..=12)
+        .filter_map(|i| start.checked_add_months(Months::new(i)))
+        .filter_map(|m| nth_weekday_of_month(m.year(), m.month(), n, weekday))
+        .find(|d| *d > from.date_naive())
+        .map(|d| d.and_time(from.time()).and_utc())
+        .unwrap_or(from)
+}
+
+/// `next_month_weekday`'s mirror: the last occurrence strictly before `from`'s date.
+fn prev_month_weekday(from: DateTime<Utc>, n: i8, weekday: Weekday) -> DateTime<Utc> {
+    let start = from.date_naive().with_day(1).unwrap_or(from.date_naive());
+    (0..=12)
+        .filter_map(|i| start.checked_sub_months(Months::new(i)))
+        .filter_map(|m| nth_weekday_of_month(m.year(), m.month(), n, weekday))
+        .find(|d| *d < from.date_naive())
+        .map(|d| d.and_time(from.time()).and_utc())
+        .unwrap_or(from)
 }
 
 /// Set the time component of `dt` to 23:59:59 in the client's local timezone.
@@ -754,5 +863,112 @@ mod tests {
     #[test]
     fn zero_interval_is_rejected() {
         assert!(parse("every 0 days").is_err());
+    }
+
+    #[test]
+    fn parse_monthly_weekday_spellings() {
+        for (input, n, w) in [
+            ("every month on the 2nd Sunday", 2, Weekday::Sun),
+            ("monthly on the second sunday", 2, Weekday::Sun),
+            ("every month on the third Friday", 3, Weekday::Fri),
+            ("last friday of the month", -1, Weekday::Fri),
+            ("the last fri of every month", -1, Weekday::Fri),
+            ("every 1st monday of the month", 1, Weekday::Mon),
+            ("first tuesday of each month at 7pm", 1, Weekday::Tue),
+            ("every month on the 5th wednesday", 5, Weekday::Wed),
+        ] {
+            let unit = parse(input).unwrap().unit;
+            assert!(
+                matches!(unit, RecurrenceUnit::MonthlyWeekday(got_n, got_w) if got_n == n && got_w == w),
+                "{input}: {unit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn monthly_weekday_needs_a_monthly_marker_and_a_valid_ordinal() {
+        assert!(parse("every 2nd monday").is_err());
+        assert!(parse("6th friday of the month").is_err());
+        assert!(parse("every month on the 2nd funday").is_err());
+        // Plain day-of-month still parses as before.
+        assert!(matches!(
+            parse("every month on the 2nd").unwrap().unit,
+            RecurrenceUnit::MonthlyDay(2)
+        ));
+    }
+
+    #[test]
+    fn canonical_monthly_weekday_round_trips() {
+        for (input, want) in [
+            (
+                "Monthly on the Second Sunday",
+                "every month on the 2nd sunday",
+            ),
+            ("last fri of the month", "every month on the last friday"),
+            (
+                "the third friday of every month at 6:30pm",
+                "every month on the 3rd friday at 6:30pm",
+            ),
+        ] {
+            let c = parse(input).unwrap().canonical();
+            assert_eq!(c, want, "{input}");
+            assert_eq!(parse(&c).unwrap().canonical(), c);
+        }
+    }
+
+    #[test]
+    fn occurrences_second_sunday() {
+        let rule = parse("every month on the 2nd sunday").unwrap();
+        let anchor = dt(2026, 1, 1, 9, 0);
+        let result = occurrences_between(&rule, anchor, anchor, dt(2026, 4, 30, 0, 0), 0);
+        assert_eq!(
+            result,
+            vec![
+                dt(2026, 1, 11, 9, 0),
+                dt(2026, 2, 8, 9, 0),
+                dt(2026, 3, 8, 9, 0),
+                dt(2026, 4, 12, 9, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn occurrences_last_friday() {
+        let rule = parse("last friday of the month").unwrap();
+        let anchor = dt(2026, 1, 1, 9, 0);
+        let result = occurrences_between(&rule, anchor, anchor, dt(2026, 3, 31, 0, 0), 0);
+        assert_eq!(
+            result,
+            vec![
+                dt(2026, 1, 30, 9, 0),
+                dt(2026, 2, 27, 9, 0),
+                dt(2026, 3, 27, 9, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn advance_and_retreat_monthly_weekday() {
+        let rule = parse("every month on the 5th friday").unwrap();
+        // 2026: Jan has five Fridays (30th); Feb–Apr don't; May does (29th).
+        let jan = dt(2026, 1, 30, 9, 0);
+        let may = dt(2026, 5, 29, 9, 0);
+        assert_eq!(advance_once(&rule, jan, 0), may);
+        assert_eq!(retreat_once(&rule, may, 0), jan);
+
+        // An off-pattern reference lands on the same month's occurrence.
+        let rule = parse("every month on the 2nd sunday").unwrap();
+        assert_eq!(
+            advance_once(&rule, dt(2026, 1, 1, 9, 0), 0),
+            dt(2026, 1, 11, 9, 0)
+        );
+        assert_eq!(
+            advance_once(&rule, dt(2026, 1, 11, 9, 0), 0),
+            dt(2026, 2, 8, 9, 0)
+        );
+        assert_eq!(
+            retreat_once(&rule, dt(2026, 2, 8, 9, 0), 0),
+            dt(2026, 1, 11, 9, 0)
+        );
     }
 }
