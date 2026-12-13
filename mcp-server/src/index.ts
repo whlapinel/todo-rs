@@ -35,6 +35,32 @@ function toEpochSecs(iso: string): number {
   return Math.floor(new Date(iso).getTime() / 1000);
 }
 
+// A series anchor plus the offset the server should judge its local day by when it snaps the
+// anchor onto the recurrence ("is this a 2nd Sunday?"). A bare YYYY-MM-DD is read as this
+// machine's local time at the web series form's default (23:59:59 for a TASK series, whose
+// anchor is a due date; 00:00 for an EVENT series), not as `new Date("YYYY-MM-DD")`'s UTC
+// midnight, which behind UTC is the previous local day. The offset is the one in effect *at*
+// the anchor, not today's, so a winter end-of-day anchor isn't pushed into the next day
+// while summer time is in effect (same rule as prl's `tz_offset_minutes_at`).
+function seriesAnchor(
+  anchor: string,
+  itemType: unknown
+): { anchorDate: number; timezoneOffsetMinutes: number } {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(anchor.trim());
+  const d = m
+    ? itemType === "TASK"
+      ? new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59)
+      : new Date(+m[1], +m[2] - 1, +m[3], 0, 0, 0)
+    : new Date(anchor);
+  if (Number.isNaN(d.getTime())) {
+    throw new Error(`invalid anchorDate '${anchor}' — use YYYY-MM-DD or an ISO 8601 date/time`);
+  }
+  return {
+    anchorDate: Math.floor(d.getTime() / 1000),
+    timezoneOffsetMinutes: d.getTimezoneOffset(),
+  };
+}
+
 // The API's own `dueOffsetDays` field keeps its historical negative-before/positive-after
 // sign convention, but the server now rejects a positive value outright (see root CLAUDE.md's
 // Recurrence section) — a sub-item can never be due after the thing it's anchored to. Tools
@@ -594,8 +620,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           projectId: { type: "string" },
           name: { type: "string" },
           description: { type: "string" },
-          recurrence: { type: "string", description: "English recurrence pattern, e.g. 'every monday' — same syntax as an item's own recurrence field" },
-          anchorDate: { type: "string", description: "ISO 8601 date/time string" },
+          recurrence: { type: "string", description: "English recurrence pattern: 'every day', 'every 2 weeks', 'every monday', 'every month on the 15th', 'every month on the 2nd sunday', 'last friday of the month', 'every year', optionally followed by 'at 9am'. Stored in a canonical spelling." },
+          anchorDate: { type: "string", description: "YYYY-MM-DD (this machine's local time: end of day for a TASK series, start of day for an EVENT series) or an ISO 8601 date/time. If it isn't on the recurrence's schedule, the server moves it forward to the first date that is (e.g. 2026-12-20 for 'every month on the 2nd sunday' is stored as 2027-01-10); read the series back to see the stored anchor." },
           itemType: {
             type: "string",
             enum: ["TASK", "EVENT"],
@@ -650,8 +676,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           seriesId: { type: "string" },
           name: { type: "string" },
           description: { type: "string" },
-          recurrence: { type: "string" },
-          anchorDate: { type: "string", description: "ISO 8601 date/time string" },
+          recurrence: { type: "string", description: "English recurrence pattern: 'every day', 'every 2 weeks', 'every monday', 'every month on the 15th', 'every month on the 2nd sunday', 'last friday of the month', 'every year', optionally followed by 'at 9am'. Stored in a canonical spelling." },
+          anchorDate: { type: "string", description: "YYYY-MM-DD (this machine's local time: end of day for a TASK series, start of day for an EVENT series) or an ISO 8601 date/time. If it isn't on the recurrence's schedule, the server moves it forward to the first date that is (e.g. 2026-12-20 for 'every month on the 2nd sunday' is stored as 2027-01-10); read the series back to see the stored anchor." },
           itemType: {
             type: "string",
             enum: ["TASK", "EVENT"],
@@ -1185,7 +1211,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const body: Record<string, unknown> = {
           name: args.name,
           recurrence: args.recurrence,
-          anchorDate: toEpochSecs(args.anchorDate as string),
+          ...seriesAnchor(args.anchorDate as string, args.itemType),
           itemType: args.itemType,
         };
         if (args.description !== undefined) body.description = args.description;
@@ -1209,7 +1235,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const body: Record<string, unknown> = {
           name: args.name,
           recurrence: args.recurrence,
-          anchorDate: toEpochSecs(args.anchorDate as string),
+          ...seriesAnchor(args.anchorDate as string, args.itemType),
           itemType: args.itemType,
         };
         if (args.description !== undefined) body.description = args.description;

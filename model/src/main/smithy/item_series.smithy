@@ -116,6 +116,13 @@ operation CreateItemSeries {
 
         @notProperty
         priority: Integer
+
+        /// The caller's timezone offset in minutes (JS `getTimezoneOffset()` convention:
+        /// positive for zones behind UTC). The server snaps `anchorDate` onto the
+        /// recurrence's schedule judged by this local day ("is this a 2nd Sunday?").
+        /// Optional: when omitted, the caller's stored profile timezone is used, then UTC.
+        @notProperty
+        timezoneOffsetMinutes: Integer
     }
 
     output := {
@@ -244,6 +251,13 @@ operation UpdateItemSeries {
 
         @notProperty
         priority: Integer
+
+        /// The caller's timezone offset in minutes (JS `getTimezoneOffset()` convention:
+        /// positive for zones behind UTC). The server snaps `anchorDate` onto the
+        /// recurrence's schedule judged by this local day ("is this a 2nd Sunday?").
+        /// Optional: when omitted, the caller's stored profile timezone is used, then UTC.
+        @notProperty
+        timezoneOffsetMinutes: Integer
     }
 
     output := {}

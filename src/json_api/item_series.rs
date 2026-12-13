@@ -40,6 +40,22 @@ fn to_summary(series: ItemSeries, rotation_user_ids: Vec<String>) -> model::Item
     }
 }
 
+/// The "local day" a series write is judged against: which day the anchor snaps onto
+/// (`item_series_service::snap_series_anchor`) and where an existing cursor re-aligns
+/// (`realigned_cursor`). The request's own `timezoneOffsetMinutes` when the client sent one,
+/// as `prl` and the MCP server do, since that's the zone the caller picked the date in.
+/// Otherwise the stored profile timezone, and failing that UTC.
+async fn request_tz_offset_minutes(
+    from_request: Option<i32>,
+    users: &Arc<dyn UserRepo>,
+    user_id: &str,
+) -> i32 {
+    match from_request {
+        Some(offset) => offset,
+        None => resolve_tz_offset_minutes(users, user_id).await,
+    }
+}
+
 pub async fn create_item_series(
     input: input::CreateItemSeriesInput,
     server::Extension(projects): server::Extension<Arc<dyn ProjectRepo>>,
@@ -48,9 +64,8 @@ pub async fn create_item_series(
     server::Extension(users): server::Extension<Arc<dyn UserRepo>>,
     server::Extension(auth): server::Extension<AuthUser>,
 ) -> Result<output::CreateItemSeriesOutput, error::CreateItemSeriesError> {
-    // Same stand-in as `update_item_series`: the local day the anchor is snapped against
-    // (see `item_series_service::create_series`) comes from the stored profile timezone.
-    let tz_offset_minutes = resolve_tz_offset_minutes(&users, &auth.user_id).await;
+    let tz_offset_minutes =
+        request_tz_offset_minutes(input.timezone_offset_minutes, &users, &auth.user_id).await;
     let series_id = item_series_service::create_series(
         &projects,
         &teams,
@@ -122,10 +137,8 @@ pub async fn update_item_series(
     server::Extension(users): server::Extension<Arc<dyn UserRepo>>,
     server::Extension(auth): server::Extension<AuthUser>,
 ) -> Result<output::UpdateItemSeriesOutput, error::UpdateItemSeriesError> {
-    // No `timezoneOffsetMinutes` on this Smithy input; the stored profile timezone is the
-    // best available stand-in for the cursor re-alignment's "local day" (see
-    // `item_series_service::realigned_cursor`), and far better than 0 for a user behind UTC.
-    let tz_offset_minutes = resolve_tz_offset_minutes(&users, &auth.user_id).await;
+    let tz_offset_minutes =
+        request_tz_offset_minutes(input.timezone_offset_minutes, &users, &auth.user_id).await;
     item_series_service::update_series(
         &projects,
         &teams,

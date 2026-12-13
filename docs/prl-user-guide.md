@@ -574,15 +574,18 @@ prl series list <project-id>
 
 ### Create an item series
 
-`<anchor>` accepts the same `YYYY-MM-DD`-or-Unix-timestamp format as
-`--due`/`--scheduled` elsewhere. It doesn't have to fall on the pattern: the
-server moves it forward to the first matching date on or after it, so
-`"every month on the 2nd sunday" 2026-12-20` is stored with an anchor of
-2027-01-10.
+`<anchor>` is `YYYY-MM-DD` or a Unix timestamp. Unlike `--due`/`--scheduled`
+elsewhere, a bare date here is read in your machine's local time: end of day
+for a task series (its anchor is a due date) and start of day for an event
+series, the same defaults as the web form. It doesn't have to fall on the
+pattern: the server moves it forward to the first matching date on or after
+it, judged by your local calendar, so `"every month on the 2nd sunday"
+2026-12-20` is stored with an anchor of 2027-01-10. `prl series get` shows
+the stored anchor.
 
 ```sh
-prl series create <project-id> "Standup" "every weekday" 2026-08-17 --item-type event
-prl series create <project-id> "Standup" "every weekday" 2026-08-17 \
+prl series create <project-id> "Standup" "every monday" 2026-08-17 --item-type event
+prl series create <project-id> "Standup" "every monday" 2026-08-17 \
   --item-type event --description "Daily sync"
 ```
 
@@ -654,7 +657,7 @@ whichever assignment mode was set). `--item-type` is required on every
 update, the same as on create.
 
 ```sh
-prl series update <project-id> <series-id> "Standup" "every weekday" 2026-08-17 \
+prl series update <project-id> <series-id> "Standup" "every monday" 2026-08-17 \
   --item-type event --description "Daily sync"
 ```
 

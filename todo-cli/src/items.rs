@@ -652,7 +652,7 @@ pub async fn cmd_items(client: &Client, cmd: ItemsCommand, user_id: Option<Strin
             // otherwise it defaults to literal UTC, which can land a date on the wrong calendar
             // day once viewed back in local time. Same minutes-to-add-to-local-to-reach-UTC
             // convention the web UI's `X-Tz-Offset-Minutes` header already uses.
-            let tz_offset_minutes = -chrono::Local::now().offset().local_minus_utc() / 60;
+            let tz_offset_minutes = crate::helpers::local_tz_offset_minutes();
             let mut req = client
                 .import_project_items()
                 .project_id(project)

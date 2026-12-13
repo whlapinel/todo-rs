@@ -1,4 +1,4 @@
-use crate::helpers::{parse_date, unwrap_or_exit};
+use crate::helpers::{parse_series_anchor, tz_offset_minutes_at, unwrap_or_exit};
 use clap::Subcommand;
 use todo_client::types::ItemType;
 use todo_client::Client;
@@ -39,9 +39,13 @@ pub enum SeriesCommand {
     Create {
         project_id: String,
         name: String,
-        /// Recurrence pattern, e.g. "every monday" — same syntax as an item's recurrence
+        /// Recurrence pattern, e.g. "every monday", "every 2 weeks", "every month on the
+        /// 15th", "every month on the 2nd sunday" or "last friday of the month",
+        /// optionally followed by "at 9am"
         recurrence: String,
-        /// Anchor date: YYYY-MM-DD or a Unix timestamp
+        /// Anchor date: YYYY-MM-DD (local time: end of day for a task series, start of day
+        /// for an event series) or a Unix timestamp. Moved forward to the first date on the
+        /// recurrence's schedule if it isn't on it already
         anchor: String,
         #[arg(long)]
         description: Option<String>,
@@ -226,14 +230,16 @@ pub async fn cmd_series(client: &Client, cmd: SeriesCommand, _user_id: Option<St
             priority,
             rotate,
         } => {
-            let anchor_date = parse_date(&anchor).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(1);
-            });
             let Some(item_type) = item_type else {
                 eprintln!("error: --item-type is required (task or event)");
                 std::process::exit(1);
             };
+            let item_type = parse_series_item_type_flag(&item_type);
+            let anchor_date = parse_series_anchor(&anchor, item_type == ItemType::Task)
+                .unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                });
             if !rotate.is_empty() && assign.is_some() {
                 eprintln!("error: --rotate and --assign are mutually exclusive");
                 std::process::exit(1);
@@ -244,7 +250,10 @@ pub async fn cmd_series(client: &Client, cmd: SeriesCommand, _user_id: Option<St
                 .name(name)
                 .recurrence(recurrence)
                 .anchor_date(anchor_date)
-                .item_type(parse_series_item_type_flag(&item_type));
+                .item_type(item_type)
+                // The offset the anchor was built with, which is what the server judges its
+                // local day by when snapping it onto the recurrence (`tz_offset_minutes_at`).
+                .timezone_offset_minutes(tz_offset_minutes_at(anchor_date.secs()));
             if let Some(description) = description {
                 req = req.description(description);
             }
@@ -327,14 +336,16 @@ pub async fn cmd_series(client: &Client, cmd: SeriesCommand, _user_id: Option<St
             priority,
             rotate,
         } => {
-            let anchor_date = parse_date(&anchor).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(1);
-            });
             let Some(item_type) = item_type else {
                 eprintln!("error: --item-type is required (task or event)");
                 std::process::exit(1);
             };
+            let item_type = parse_series_item_type_flag(&item_type);
+            let anchor_date = parse_series_anchor(&anchor, item_type == ItemType::Task)
+                .unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                });
             if !rotate.is_empty() && assign.is_some() {
                 eprintln!("error: --rotate and --assign are mutually exclusive");
                 std::process::exit(1);
@@ -346,7 +357,10 @@ pub async fn cmd_series(client: &Client, cmd: SeriesCommand, _user_id: Option<St
                 .name(name)
                 .recurrence(recurrence)
                 .anchor_date(anchor_date)
-                .item_type(parse_series_item_type_flag(&item_type));
+                .item_type(item_type)
+                // The offset the anchor was built with, which is what the server judges its
+                // local day by when snapping it onto the recurrence (`tz_offset_minutes_at`).
+                .timezone_offset_minutes(tz_offset_minutes_at(anchor_date.secs()));
             if let Some(description) = description {
                 req = req.description(description);
             }
