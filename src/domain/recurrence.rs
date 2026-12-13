@@ -142,9 +142,12 @@ pub fn parse(s: &str) -> Result<RecurrenceRule, String> {
             .iter()
             .find_map(|sfx| rest.strip_suffix(sfx))
             .unwrap_or(rest);
-        let day: u32 = digits
-            .parse()
-            .map_err(|_| format!("invalid day number in \"{s}\""))?;
+        let day: u32 = digits.parse().map_err(|_| {
+            format!(
+                "\"{rest}\" in \"{s}\" isn't a day of the month or a weekday of the \
+                     month — try e.g. \"15th\", \"2nd sunday\" or \"last friday\""
+            )
+        })?;
         if !(1..=31).contains(&day) {
             return Err(format!("day {day} out of range in \"{s}\""));
         }

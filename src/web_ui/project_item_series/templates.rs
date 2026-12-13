@@ -151,3 +151,18 @@ pub struct EditProjectItemSeriesPageTemplate {
     /// sub-template because the three CRUD routes return that same fragment on its own.
     pub children_html: String,
 }
+
+/// The New/Edit series form's live Repeat/Anchor preview
+/// (`handlers::project_item_series_schedule_preview`). All-empty (the `Default`) renders an
+/// empty container, for a blank Repeat field.
+#[derive(Template, Default)]
+#[template(path = "project_item_series/schedule_preview.html")]
+pub struct SchedulePreviewTemplate {
+    /// The canonical spelling the series will be saved with.
+    pub recurrence: Option<String>,
+    pub has_anchor: bool,
+    /// Set only when saving would move the anchor onto the schedule.
+    pub moved_anchor_label: Option<String>,
+    pub upcoming_labels: Vec<String>,
+    pub error: Option<String>,
+}

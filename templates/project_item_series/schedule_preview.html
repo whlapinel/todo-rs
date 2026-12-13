@@ -1,0 +1,15 @@
+{% if let Some(message) = error %}
+<p class="text-xs text-red-600 dark:text-red-400">{{ message }}</p>
+{% else if let Some(r) = recurrence %}
+<div class="space-y-0.5 text-xs text-gray-500 dark:text-gray-400">
+  <p>Saves as <span class="font-medium text-gray-700 dark:text-gray-300">{{ r }}</span></p>
+  {% if let Some(moved) = moved_anchor_label %}
+  <p class="text-amber-700 dark:text-amber-400">Your anchor isn't on this schedule, so it will move to {{ moved }}.</p>
+  {% endif %}
+  {% if !has_anchor %}
+  <p>Pick an anchor date to see upcoming dates.</p>
+  {% else if !upcoming_labels.is_empty() %}
+  <p>Next: {% for d in upcoming_labels %}{{ d }}{% if !loop.last %} · {% endif %}{% endfor %}</p>
+  {% endif %}
+</div>
+{% endif %}

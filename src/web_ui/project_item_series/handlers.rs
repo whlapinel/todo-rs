@@ -15,7 +15,7 @@ use crate::web_ui::project_item_series::{
     combine_local_to_utc, end_of_day, non_empty, render, start_of_day,
 };
 use crate::web_ui::project_tasks::{active_member_options, list_filters_from_parts, names_for};
-use crate::web_ui::{TzOffset, hx_redirect, to_local};
+use crate::web_ui::{TzOffset, format_display_date, hx_redirect, to_local};
 use askama::Template;
 use axum::extract::{Extension, Form, Path, Query};
 use axum::http::HeaderMap;
@@ -370,6 +370,85 @@ fn anchor_default_time(item_type: ItemKind) -> chrono::NaiveTime {
     } else {
         start_of_day()
     }
+}
+
+/// The Repeat/Anchor fields' live preview query. The preview element includes its form but
+/// narrows it with `hx-params` to just these four, so a long description never rides along
+/// in the GET URL.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulePreviewQuery {
+    recurrence: Option<String>,
+    anchor_date: Option<String>,
+    anchor_time: Option<String>,
+    item_type: Option<String>,
+}
+
+/// How many upcoming dates the preview lists.
+const PREVIEW_COUNT: usize = 3;
+
+/// `GET /web/projects/{project_id}/series/preview`: what saving the New/Edit series form's
+/// Repeat and Anchor fields would store (`item_series_service::preview_schedule`). The
+/// anchor is resolved exactly as the save handlers resolve it: same `combine_local_to_utc`,
+/// same Kind-dependent default time. No membership check: it reads no project data. An empty
+/// Repeat field renders nothing, so a fresh New form doesn't open on an error.
+pub async fn project_item_series_schedule_preview(
+    Path(_project_id): Path<String>,
+    TzOffset(tz): TzOffset,
+    Query(q): Query<SchedulePreviewQuery>,
+) -> Result<Html<String>, ItemError> {
+    let recurrence = non_empty(&q.recurrence);
+    let Some(recurrence) = recurrence else {
+        return render(SchedulePreviewTemplate::default());
+    };
+    let item_type = q
+        .item_type
+        .as_deref()
+        .and_then(|t| parse_item_type(t).ok())
+        .unwrap_or(ItemKind::Task);
+    let anchor_time = non_empty(&q.anchor_time);
+    let anchor = q.anchor_date.as_deref().and_then(|d| {
+        combine_local_to_utc(
+            d.trim(),
+            anchor_time.as_deref(),
+            tz,
+            anchor_default_time(item_type),
+        )
+    });
+    // Without an anchor there's nothing to snap or list from, but the parse still runs so
+    // a typo is caught before the anchor is filled in. Any instant works for that; the
+    // dates computed from it are discarded.
+    let preview = item_series_service::preview_schedule(
+        &recurrence,
+        anchor.unwrap_or_else(Utc::now),
+        Utc::now(),
+        PREVIEW_COUNT,
+        tz,
+    );
+    let template = match preview {
+        Err(ItemError::Invalid(message)) => SchedulePreviewTemplate {
+            error: Some(message),
+            ..Default::default()
+        },
+        Err(e) => return Err(e),
+        Ok(p) => {
+            let with_time = anchor_time.is_some() || p.has_time_override;
+            let label = |d: DateTime<Utc>| format_display_date(to_local(d, tz), with_time);
+            SchedulePreviewTemplate {
+                recurrence: Some(p.recurrence),
+                has_anchor: anchor.is_some(),
+                moved_anchor_label: (anchor.is_some() && p.anchor_moved)
+                    .then(|| label(p.anchor_date)),
+                upcoming_labels: if anchor.is_some() {
+                    p.upcoming.into_iter().map(label).collect()
+                } else {
+                    Vec::new()
+                },
+                error: None,
+            }
+        }
+    };
+    render(template)
 }
 
 pub async fn create_project_item_series_form(
@@ -1274,4 +1353,58 @@ pub async fn duplicate_project_item_series_form(
     .await?;
     let location = format!("/web/projects/{_project_id}/series");
     Ok(hx_redirect(location))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn preview(recurrence: &str, anchor_date: &str, item_type: &str) -> String {
+        let q = SchedulePreviewQuery {
+            recurrence: Some(recurrence.to_string()),
+            anchor_date: Some(anchor_date.to_string()),
+            anchor_time: None,
+            item_type: Some(item_type.to_string()),
+        };
+        project_item_series_schedule_preview(Path("p1".to_string()), TzOffset(0), Query(q))
+            .await
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn preview_shows_canonical_rule_and_a_moved_anchor() {
+        // Far-future anchor, so "Next" is rooted at the anchor rather than at today.
+        let html = preview("Monthly on the second Sunday", "2099-01-01", "TASK").await;
+        assert!(html.contains("every month on the 2nd sunday"), "{html}");
+        assert!(html.contains("will move to Sun 11 Jan 2099"), "{html}");
+        assert!(
+            html.contains("Next: Sun 11 Jan 2099 · Sun 8 Feb 2099 · Sun 8 Mar 2099"),
+            "{html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_omits_the_move_note_for_an_on_schedule_anchor() {
+        let html = preview("every month on the 2nd sunday", "2099-01-11", "EVENT").await;
+        assert!(!html.contains("will move"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn preview_shows_the_parse_error() {
+        let html = preview("every month on the 2nd funday", "2099-01-01", "TASK").await;
+        assert!(
+            html.contains("isn&#39;t a day of the month or a weekday"),
+            "{html}"
+        );
+        let html = preview("every purple", "2099-01-01", "TASK").await;
+        assert!(html.contains("unrecognized recurrence"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn preview_is_empty_for_a_blank_rule_and_asks_for_a_missing_anchor() {
+        assert!(preview("  ", "2099-01-01", "TASK").await.trim().is_empty());
+        let html = preview("every day", "", "TASK").await;
+        assert!(html.contains("Pick an anchor date"), "{html}");
+    }
 }

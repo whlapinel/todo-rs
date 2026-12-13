@@ -337,6 +337,10 @@ fn build_web_router() -> Router {
             get(new_project_item_series_page),
         )
         .route(
+            "/projects/:project_id/series/preview",
+            get(project_item_series_schedule_preview),
+        )
+        .route(
             "/projects/:project_id/series/:series_id/edit",
             get(edit_project_item_series_page),
         )

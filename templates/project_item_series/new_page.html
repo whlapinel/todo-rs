@@ -39,7 +39,7 @@
     </label>
     <label class="block text-sm/6 font-medium text-gray-900 dark:text-white">Repeat <span class="text-red-500" aria-hidden="true">*</span>
       <div class="mt-2">
-        <input type="text" name="recurrence" placeholder="e.g. every monday" required
+        <input type="text" name="recurrence" placeholder="e.g. every monday, every 2 weeks, last friday of the month" required
                class="block w-full rounded-md bg-white px-3 py-1.5 text-base text-gray-900 outline-1 -outline-offset-1 outline-gray-300 placeholder:text-gray-400 focus:outline-2 focus:-outline-offset-2 focus:outline-indigo-600 sm:text-sm/6 dark:bg-white/5 dark:text-white dark:outline-white/10 dark:placeholder:text-gray-500 dark:focus:outline-indigo-500" />
       </div>
     </label>
@@ -197,6 +197,17 @@
         </div>
       </label>
       <p class="mt-1 text-xs text-gray-400 dark:text-gray-500">If no time is given: with a Due date basis this defaults to 23:59, otherwise to 00:00.</p>
+      <!-- Live preview of what Repeat + Anchor will save as (canonical rule, a snapped anchor,
+           the next few dates, or the parse error). Lives after Anchor because it depends on
+           both; re-fetched on input to either, or to Kind (which sets the anchor's default
+           time). Overrides the body's inherited #page target/select, like base.html's
+           notifications loader. -->
+      <div id="schedule-preview" class="mt-2" aria-live="polite"
+           hx-get="/web/projects/{{ project_id }}/series/preview"
+           hx-include="closest form"
+           hx-params="recurrence,anchorDate,anchorTime,itemType"
+           hx-trigger="load, input[target.matches('[name=recurrence],[name=anchorDate],[name=anchorTime],[name=itemType]')] delay:400ms from:closest form"
+           hx-target="this" hx-select="unset" hx-swap="innerHTML"></div>
     </div>
     <div class="mt-5 sm:mt-6 sm:grid sm:grid-flow-row-dense sm:grid-cols-2 sm:gap-3">
       <button type="submit"

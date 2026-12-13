@@ -1048,6 +1048,55 @@ fn snap_series_anchor(
     ))
 }
 
+/// What saving `recurrence`/`anchor` would store, for a form's live preview: the canonical
+/// recurrence, the snapped anchor (and whether it moved), and the next `count` occurrences
+/// on or after `now` (or after the anchor, if that's later). Built from the same
+/// `normalize_series_recurrence`/`snap_series_anchor` the save path runs, so the preview
+/// can't drift from what `create_series`/`update_series` actually persist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchedulePreview {
+    pub recurrence: String,
+    pub anchor_date: DateTime<Utc>,
+    pub anchor_moved: bool,
+    /// The rule fixes its own time of day ("... at 8am"), so occurrence times are
+    /// meaningful to display even if the anchor's own time was defaulted.
+    pub has_time_override: bool,
+    pub upcoming: Vec<DateTime<Utc>>,
+}
+
+/// Pure (no repo access, no membership check): it reads nothing but its arguments, so
+/// there's nothing in a project to protect. An `Err` is the same parse error saving would
+/// return, which is the preview's other job — showing the supported phrasings.
+pub fn preview_schedule(
+    recurrence: &str,
+    anchor: DateTime<Utc>,
+    now: DateTime<Utc>,
+    count: usize,
+    tz_offset_minutes: i32,
+) -> Result<SchedulePreview, ItemError> {
+    let canonical = normalize_series_recurrence(recurrence)?;
+    let anchor_date = snap_series_anchor(&canonical, anchor, tz_offset_minutes)?;
+    let rule = recurrence::parse(&canonical).map_err(ItemError::Invalid)?;
+    let from = anchor_date.max(now);
+    let upcoming = recurrence::occurrences_between(
+        &rule,
+        anchor_date,
+        from,
+        from + chrono::Duration::days(731),
+        tz_offset_minutes,
+    )
+    .into_iter()
+    .take(count)
+    .collect();
+    Ok(SchedulePreview {
+        recurrence: canonical,
+        anchor_date,
+        anchor_moved: anchor_date != anchor,
+        has_time_override: rule.time_override.is_some(),
+        upcoming,
+    })
+}
+
 /// The only two legal values for `basis` are `None` and `Some("COMPLETION")` — see
 /// `ItemSeries::basis`'s doc comment, including why the once-legal `"DUE_DATE"` is now
 /// rejected like any other unrecognized string rather than silently treated as `None`.
@@ -4122,6 +4171,61 @@ mod tests {
         )
         .await
         .expect("update should succeed");
+    }
+
+    #[test]
+    fn preview_schedule_reports_the_snapped_anchor_and_upcoming_dates() {
+        let p = preview_schedule(
+            "Monthly on the second Sunday",
+            utc("2026-12-20T23:59:59Z"),
+            utc("2026-12-13T12:00:00Z"),
+            3,
+            0,
+        )
+        .unwrap();
+        assert_eq!(p.recurrence, "every month on the 2nd sunday");
+        assert_eq!(p.anchor_date, utc("2027-01-10T23:59:59Z"));
+        assert!(p.anchor_moved);
+        assert!(!p.has_time_override);
+        assert_eq!(
+            p.upcoming,
+            vec![
+                utc("2027-01-10T23:59:59Z"),
+                utc("2027-02-14T23:59:59Z"),
+                utc("2027-03-14T23:59:59Z"),
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_schedule_lists_from_now_for_a_past_anchor() {
+        let p = preview_schedule(
+            "every monday at 9am",
+            utc("2026-01-05T09:00:00Z"),
+            utc("2026-12-13T12:00:00Z"),
+            2,
+            0,
+        )
+        .unwrap();
+        assert!(!p.anchor_moved);
+        assert!(p.has_time_override);
+        assert_eq!(
+            p.upcoming,
+            vec![utc("2026-12-14T09:00:00Z"), utc("2026-12-21T09:00:00Z")]
+        );
+    }
+
+    #[test]
+    fn preview_schedule_returns_the_parse_error() {
+        let err = preview_schedule(
+            "every purple",
+            utc("2026-12-20T00:00:00Z"),
+            utc("2026-12-13T00:00:00Z"),
+            3,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ItemError::Invalid(m) if m.contains("unrecognized recurrence")));
     }
 
     #[tokio::test]
